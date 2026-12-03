@@ -3,7 +3,12 @@ import SwiftUI
 struct StatsView: View {
     @ObservedObject var player: PlayerService
     @ObservedObject private var stats = ListeningStatsStore.shared
+    @ObservedObject private var albumHistory = AlbumHistoryStore.shared
     @State private var range: StatsRange = .week
+    /// Releases found by searching for a top album that isn't in `AlbumHistoryStore`, so its
+    /// row can open the album page. Kept across range switches; a miss is remembered as nil so
+    /// a range flip doesn't search for it again.
+    @State private var resolvedAlbums: [AlbumKey: Album?] = [:]
 
     enum StatsRange: String, CaseIterable, Identifiable {
         case week = "Week"
@@ -38,6 +43,14 @@ struct StatsView: View {
         var id: String { name }
     }
 
+    private struct AlbumStat: Identifiable {
+        let key: AlbumKey
+        let count: Int
+        /// The most recent play's artwork — a song from a release carries the release's art.
+        let thumbnailUrl: String?
+        var id: AlbumKey { key }
+    }
+
     private struct SongStat: Identifiable {
         let track: Track
         let count: Int
@@ -70,6 +83,34 @@ struct StatsView: View {
         for event in eventsInRange { tracksByID[event.track.id] = event.track }
         return PlayRanking.top(eventsInRange, by: \.track.id, limit: 10)
             .compactMap { entry in tracksByID[entry.key].map { SongStat(track: $0, count: entry.count) } }
+    }
+
+    private var topAlbums: [AlbumStat] {
+        var art: [AlbumKey: (Date, String)] = [:]
+        for event in eventsInRange {
+            guard let key = AlbumKey(event.track), let url = event.track.thumbnailUrl else { continue }
+            if (art[key]?.0 ?? .distantPast) <= event.playedAt { art[key] = (event.playedAt, url) }
+        }
+        return PlayRanking.topAlbums(eventsInRange, limit: 10)
+            .map { AlbumStat(key: $0.key, count: $0.count, thumbnailUrl: art[$0.key]?.1) }
+    }
+
+    /// The release a row opens: one already opened (and so in history) first, else what a
+    /// search turned up.
+    private func album(for key: AlbumKey) -> Album? {
+        albumHistory.albums.first(where: key.matches) ?? resolvedAlbums[key] ?? nil
+    }
+
+    /// Looks up the top albums that have never been opened, one search each, so their rows
+    /// can link to the album page. A row whose search finds nothing that matches by name stays
+    /// a plain row — opening the wrong release would be worse than opening none.
+    private func resolveAlbums(_ keys: [AlbumKey]) async {
+        for key in keys where resolvedAlbums[key] == nil
+            && !albumHistory.albums.contains(where: key.matches) {
+            let results = (try? await InnerTubeClient.searchAlbums(query: "\(key.title) \(key.artist)", limit: 5)) ?? []
+            if Task.isCancelled { return }
+            resolvedAlbums[key] = .some(results.first(where: key.matches))
+        }
     }
 
     private var totalListeningSeconds: Int {
@@ -118,6 +159,17 @@ struct StatsView: View {
                         }
                     }
 
+                    if !topAlbums.isEmpty {
+                        section("Top Albums") {
+                            ForEach(Array(topAlbums.enumerated()), id: \.element.id) { index, album in
+                                albumRow(rank: index + 1, album: album)
+                                if album.id != topAlbums.last?.id {
+                                    hairline(leading: Self.songTextLeading)
+                                }
+                            }
+                        }
+                    }
+
                     if !topSongs.isEmpty {
                         section("Top Songs") {
                             ForEach(Array(topSongs.enumerated()), id: \.element.id) { index, song in
@@ -138,6 +190,7 @@ struct StatsView: View {
             .background(Theme.screenBackground)
         }
         .background(Theme.screenBackground)
+        .task(id: topAlbums.map(\.key)) { await resolveAlbums(topAlbums.map(\.key)) }
         .navigationTitle("Your Stats")
         .compactNavigationTitle()
     }
@@ -210,6 +263,38 @@ struct StatsView: View {
             playCount(artist.count)
         }
         .padding(.vertical, Theme.Metrics.rowVertical)
+    }
+
+    @ViewBuilder
+    private func albumRow(rank: Int, album: AlbumStat) -> some View {
+        let label = HStack(spacing: Theme.Space.md) {
+            rankLabel(rank)
+            RemoteImage(url: album.thumbnailUrl, size: Theme.ArtSize.row)
+            VStack(alignment: .leading, spacing: Theme.Metrics.labelSpacing) {
+                Text(album.key.title)
+                    .font(.rowTitle)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(album.key.artist)
+                    .font(.rowSubtitle)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: Theme.Space.md)
+            playCount(album.count)
+        }
+        .padding(.vertical, Theme.Metrics.rowVertical)
+        .contentShape(Rectangle())
+
+        // A `LibraryDestination` value, not a destination of this screen's own: on the Mac a
+        // link carrying a type no inner stack registers is taken by the split view's detail
+        // stack and replaces the transport bar with it.
+        if let resolved = self.album(for: album.key) {
+            NavigationLink(value: LibraryDestination.album(resolved)) { label }
+                .buttonStyle(.plain)
+        } else {
+            label
+        }
     }
 
     private func songRow(rank: Int, song: SongStat) -> some View {

@@ -66,3 +66,52 @@ enum PlayRanking {
             .map { $0 }
     }
 }
+
+/// Which release a play belongs to, for the Stats album leaderboard.
+///
+/// A play only knows its album by *name* — `Track` carries no `browseId` — so the key is the
+/// name together with the artist. The name alone would merge every "Greatest Hits" there is.
+/// Compared case-insensitively, because the same release comes back as "Random Access
+/// Memories" from one endpoint and "Random Access memories" from another.
+struct AlbumKey: Hashable, Comparable {
+    let title: String
+    let artist: String
+
+    init(title: String, artist: String) {
+        self.title = title
+        self.artist = artist
+    }
+
+    /// Nil for a play with no album, or one whose "album" is blank.
+    init?(_ track: Track) {
+        guard let album = track.album?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !album.isEmpty else { return nil }
+        self.init(title: album, artist: track.artist)
+    }
+
+    private var folded: (String, String) {
+        (title.lowercased(), artist.lowercased())
+    }
+
+    static func == (a: AlbumKey, b: AlbumKey) -> Bool { a.folded == b.folded }
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(folded.0)
+        hasher.combine(folded.1)
+    }
+    static func < (a: AlbumKey, b: AlbumKey) -> Bool { a.folded < b.folded }
+
+    /// Whether a catalogue release is this one. The artist is matched loosely: a search row
+    /// can say "Daft Punk" where the play said "Daft Punk & Pharrell Williams", or the reverse.
+    func matches(_ album: Album) -> Bool {
+        guard album.title.lowercased() == folded.0 else { return false }
+        let a = album.artist.lowercased(), b = folded.1
+        return a == b || a.contains(b) || b.contains(a)
+    }
+}
+
+extension PlayRanking {
+    /// The most-played albums, skipping plays that don't name one.
+    static func topAlbums(_ events: [PlayEvent], limit: Int) -> [Entry<AlbumKey>] {
+        top(events.filter { AlbumKey($0.track) != nil }, by: { AlbumKey($0.track)! }, limit: limit)
+    }
+}
